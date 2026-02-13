@@ -13,26 +13,23 @@ from loguru import logger
 
 from pipecat.adapters.schemas.tools_schema import ToolsSchema
 from pipecat_window_functions import (
-    handle_list_windows,
-    handle_remember_window,
-    handle_send_text_to_window,
-    list_windows_schema,
-    remember_window_schema,
-    send_text_to_window_schema,
+    list_windows,
+    remember_window,
+    send_text_to_window,
 )
-from pipecat.frames.frames import TranscriptionMessage, StartFrame, StopFrame
+from pipecat.frames.frames import StartFrame, StopFrame
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.runner import PipelineRunner
 from pipecat.pipeline.task import PipelineParams, PipelineTask
-from pipecat.processors.aggregators.openai_llm_context import OpenAILLMContext
-from pipecat.processors.transcript_processor import TranscriptProcessor
+from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair
 from pipecat.runner.types import RunnerArguments
 from pipecat.runner.utils import create_transport
-from pipecat.services.openai_realtime_beta import (
+from pipecat.services.openai.realtime.llm import (
     InputAudioNoiseReduction,
     InputAudioTranscription,
-    OpenAIRealtimeBetaLLMService,
+    OpenAIRealtimeLLMService,
     SemanticTurnDetection,
     SessionProperties,
 )
@@ -46,14 +43,12 @@ load_dotenv(override=True)
 with open("prompt-realtime-api.txt", "r") as f:
     SYSTEM_INSTRUCTION = f.read()
 
-# SYSTEM_INSTRUCTION = "Be a helpful assistant."
-
-# Create tools schema with window control functions
+# Create tools schema — direct functions serve as both handler and schema source
 tools = ToolsSchema(
     standard_tools=[
-        list_windows_schema,
-        remember_window_schema,
-        send_text_to_window_schema,
+        list_windows,
+        remember_window,
+        send_text_to_window,
     ]
 )
 
@@ -74,51 +69,41 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
 
     session_properties = SessionProperties(
         input_audio_transcription=InputAudioTranscription(),
-        # Set openai TurnDetection parameters. Not setting this at all will turn it
-        # on by default
         turn_detection=SemanticTurnDetection(),
-        # Or set to False to disable openai turn detection and use transport VAD
-        # turn_detection=False,
         input_audio_noise_reduction=InputAudioNoiseReduction(type="near_field"),
         instructions=SYSTEM_INSTRUCTION,
     )
 
-    llm = OpenAIRealtimeBetaLLMService(
+    llm = OpenAIRealtimeLLMService(
         api_key=os.getenv("OPENAI_API_KEY"),
         session_properties=session_properties,
         start_audio_paused=False,
         model="gpt-realtime",
     )
 
-    # Register window control functions
-    llm.register_function("list_windows", handle_list_windows)
-    llm.register_function("remember_window", handle_remember_window)
-    llm.register_function("send_text_to_window", handle_send_text_to_window)
+    # Register window control functions (direct function pattern)
+    llm.register_direct_function(list_windows)
+    llm.register_direct_function(remember_window)
+    llm.register_direct_function(send_text_to_window)
 
-    transcript = TranscriptProcessor()
-
-    # Create a standard OpenAI LLM context object using the normal messages format. The
-    # OpenAIRealtimeBetaLLMService will convert this internally to messages that the
-    # openai WebSocket API can understand.
-    context = OpenAILLMContext(
+    context = LLMContext(
         [{"role": "user", "content": "Say hello!"}],
         tools,
     )
 
-    context_aggregator = llm.create_context_aggregator(context)
+    user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context)
 
+    # Manual RTVI setup — needed for on_client_message event handler
     rtvi = RTVIProcessor(config=RTVIConfig(config=[]))
 
     pipeline = Pipeline(
         [
-            transport.input(),  # Transport user input
-            context_aggregator.user(),
+            transport.input(),
+            user_aggregator,
             rtvi,
-            llm,  # LLM
-            transcript.user(),  # Placed after the LLM, as LLM pushes TranscriptionFrames downstream
-            transport.output(),  # Transport bot output
-            transcript.assistant(),  # After the transcript output, to time with the audio output
-            context_aggregator.assistant(),
+            llm,
+            transport.output(),
+            assistant_aggregator,
         ]
     )
 
@@ -135,7 +120,7 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     @transport.event_handler("on_client_connected")
     async def on_client_connected(transport, client):
         logger.info("Client connected")
-        await task.queue_frames([context_aggregator.user().get_context_frame()])
+        await task.queue_frames([user_aggregator.get_context_frame()])
 
     @transport.event_handler("on_client_disconnected")
     async def on_client_disconnected(transport, client):
@@ -165,15 +150,6 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
                 logger.info("Input unmuted via client-message")
         except Exception:
             logger.exception("Error handling client-message (mute-unmute)")
-
-    # Register event handler for transcript updates
-    @transcript.event_handler("on_transcript_update")
-    async def on_transcript_update(processor, frame):
-        for msg in frame.messages:
-            if isinstance(msg, TranscriptionMessage):
-                timestamp = f"[{msg.timestamp}] " if msg.timestamp else ""
-                line = f"{timestamp}{msg.role}: {msg.content}"
-                logger.info(f"Transcript: {line}")
 
     # Also support typed client messages surfaced via RTVI
     @rtvi.event_handler("on_client_message")
