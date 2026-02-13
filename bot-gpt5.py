@@ -23,13 +23,10 @@ from pipecat_window_functions import (
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.runner import PipelineRunner
 from pipecat.pipeline.task import PipelineParams, PipelineTask
-from pipecat.processors.aggregators.openai_llm_context import OpenAILLMContext
-from pipecat.services.openai.base_llm import BaseOpenAILLMService
+from pipecat.services.openai_realtime.context import OpenAIRealtimeLLMContext
 from pipecat.runner.types import RunnerArguments
 from pipecat.runner.utils import create_transport
-from pipecat.services.openai.llm import OpenAILLMService
-from pipecat.services.openai.stt import OpenAISTTService
-from pipecat.services.openai.tts import OpenAITTSService
+from pipecat.services.openai_realtime.openai import OpenAIRealtimeLLMService
 from pipecat.transports.base_transport import BaseTransport, TransportParams
 from pipecat.processors.frameworks.rtvi import RTVIConfig, RTVIObserver, RTVIProcessor
 from pipecat.audio.vad.silero import SileroVADAnalyzer
@@ -66,57 +63,29 @@ transport_params = {
 }
 
 
-# Arguably this should be the default
-class TTSNoEmptyStrings(OpenAITTSService):
-    async def run_tts(self, text: str):
-        logger.info(f"[TTS] Running TTS for text: {text}")
-        # strip whitespace and punctuation
-        text = text.strip().strip(".,;:!?'-\"‘’“”()[]{}")
-        # if text is empty, skip
-        if not text:
-            logger.info("[TTS] Skipping empty text")
-            return
-
-        async for chunk in super().run_tts(text):
-            yield chunk
-
-
 async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     logger.info("Starting bot")
 
-    stt = OpenAISTTService(
+    # OpenAI Realtime service handles STT, LLM, and TTS in one service
+    realtime_llm = OpenAIRealtimeLLMService(
         api_key=os.getenv("OPENAI_API_KEY"),
-    )
-    llm = OpenAILLMService(
-        api_key=os.getenv("OPENAI_API_KEY"),
-        model="gpt-5",
-        params=BaseOpenAILLMService.InputParams(
-            extra={
-                "service_tier": "priority",
-                "reasoning_effort": "minimal",
-            },
-        ),
-    )
-    tts = TTSNoEmptyStrings(
-        api_key=os.getenv("OPENAI_API_KEY"),
+        model="gpt-realtime",
     )
 
     # Register window control functions
-    llm.register_function("list_windows", handle_list_windows)
-    llm.register_function("remember_window", handle_remember_window)
-    llm.register_function("send_text_to_window", handle_send_text_to_window)
+    realtime_llm.register_function("list_windows", handle_list_windows)
+    realtime_llm.register_function("remember_window", handle_remember_window)
+    realtime_llm.register_function("send_text_to_window", handle_send_text_to_window)
 
-    # Create a standard OpenAI LLM context object using the normal messages format. The
-    # OpenAIRealtimeBetaLLMService will convert this internally to messages that the
-    # openai WebSocket API can understand.
-    context = OpenAILLMContext(
+    # Create OpenAI Realtime context
+    context = OpenAIRealtimeLLMContext(
         [
             {"role": "system", "content": SYSTEM_INSTRUCTION},
             {"role": "user", "content": "Say hello!"},
         ],
         tools,
     )
-    context_aggregator = llm.create_context_aggregator(context)
+    context_aggregator = realtime_llm.create_context_aggregator(context)
 
     rtvi = RTVIProcessor(config=RTVIConfig(config=[]))
 
@@ -124,10 +93,8 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
         [
             transport.input(),  # Transport user input
             rtvi,
-            stt,
             context_aggregator.user(),
-            llm,
-            tts,
+            realtime_llm,  # Handles STT, LLM, and TTS internally
             transport.output(),
             context_aggregator.assistant(),
         ]
